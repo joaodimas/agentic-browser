@@ -1,0 +1,21 @@
+{
+  "name": "agentic-browser",
+  "version": "0.4.0",
+  "private": true,
+  "type": "module",
+  "description": "Local browser coordination for agents with MCP and CLI adapters",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "setup:local": "node setup-local.mjs",
+    "test": "node --test test/*.test.mjs",
+    "start": "node src/daemon.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "playwright": "1.62.0",
+    "tldts": "7.4.19",
+    "zod": "4.6.7"
+  }
+}
