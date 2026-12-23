@@ -1,6 +1,14 @@
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { STATE, name, privateDir, load, save, rpc, fail, PERSONAL_PROFILE, PERSONAL_SOCKET } from './common.mjs';
+import { STATE, name, normalizeOrigin, privateDir, load, save, rpc, fail, PERSONAL_PROFILE, PERSONAL_SOCKET } from './common.mjs';
+
+function sameOrigins(requested, active) {
+  if (!Array.isArray(requested) || !Array.isArray(active)) return false;
+  try {
+    const origins = new Set(requested.map(url => normalizeOrigin(url, { test: process.env.AGENTIC_BROWSER_TEST === '1' })));
+    return origins.size === active.length && active.every(o => origins.has(o));
+  } catch { return false; }
+}
 
 async function browserRequest(body) {
   if (body.profile === PERSONAL_PROFILE) return rpc(body, PERSONAL_SOCKET);
@@ -28,10 +36,17 @@ export class BrowserClient {
     if (operation === 'acquire') {
       // Idempotent acquire preserves an active MFA handoff; resume is explicit.
       if (leases[args.profile]) {
-        try { return await this.request({ ...args, operation: 'owned_status', client: this.client, owner: this.owner, token: leases[args.profile] }); }
+        try {
+          const active = await this.request({ ...args, operation: 'owned_status', client: this.client, owner: this.owner, token: leases[args.profile] });
+          if (args.embedded_origins !== undefined &&
+              (!sameOrigins(args.origins, active.origins) || !sameOrigins(args.embedded_origins, active.embedded_origins)))
+            fail('ORIGIN_CHANGE', 'The current lease has a different policy. Preserve active handoffs.');
+          return active;
+        }
         catch (e) { if (!['NOT_OWNER', 'LEASE_EXPIRED'].includes(e.code)) throw e; delete leases[args.profile]; save(this.cache, leases); }
       }
-      const result = await this.request({ ...args, operation, client: this.client, owner: this.owner });
+      const op = args.embedded_origins === undefined ? operation : 'acquire_scoped';
+      const result = await this.request({ ...args, operation: op, client: this.client, owner: this.owner });
       leases[args.profile] = result.token; save(this.cache, leases);
       const { token, ...publicResult } = result;
       return publicResult;

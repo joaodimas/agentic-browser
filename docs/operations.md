@@ -565,6 +565,54 @@ route hook does not report every HTTP redirect hop. Post-navigation, frame and
 credential checks remain separate, so this diagnostic is evidence of actual
 guard aborts only.
 
+## Scoped page resources
+
+For an authorized restricted task, verify the page and its dependencies
+independently. Ask the owner to approve the exact HTTPS origins within the task.
+Supply both lists on **a fresh acquisition** using the CLI or
+`browser_acquire`. Example with reserved hostnames:
+
+```sh
+agentic-browser acquire reading-task --client agent --owner TASK-ID \
+  --json '{"task":"Read approved page","origins":["https://page.example"],"embedded_origins":["https://assets.example"]}'
+```
+
+* `origins` allows top-level documents and controls. `embedded_origins` only
+  allows pages in child frames and ordinary page resources such as images,
+  scripts, stylesheets and fetches under an approved page. A script executes
+  with the embedding site's privileges, so approve only trusted origins.
+  Chrome's web security rules still apply.
+* Use up to 20 exact origins in each list. Include a nondefault port if needed.
+  The lists must be disjoint. No wildcard, credentials, paths, queries or
+  fragments. Supply at least one navigation origin. `embedded_origins: []`
+  restricts page requests to the navigation list. Omitting the field keeps
+  legacy routing (check documents, leave ordinary assets alone).
+* Check that the acquisition result echoes both lists. An old broker rejects
+  the scoped wire operation. Update the broker and adapter together and
+  reconnect MCP clients when idle. An older MCP schema can discard unknown
+  fields. Stop if the expected policy is absent. Do not fall back to
+  unrestricted acquisition or promote a dependency using `add_origins`.
+* The permission belongs to one lease. Handoffs keep it. Release clears it.
+  Changing the list requires a fresh task. Leave older tabs, active handoffs
+  and their owners in place. A shared profile still shares site logins.
+  Use a separate named profile for isolated storage.
+* The agent cannot inspect a dependency frame or its descendants, take a
+  screenshot or use coordinate clicks on a scoped lease. Ordinary approved
+  page refs still work. Human checks belong in the private viewer. Hand off
+  the same tab and wait for the user. Never automate a challenge.
+* Tabs and snapshots return up to eight recent `blocked_resources` entries
+  for the current page, with only `kind` (`frame` or `resource`) and HTTPS
+  `origin`. A main document navigation clears them. No URL paths, headers,
+  credentials or request bodies enter these diagnostics. A declared iframe
+  source in `frames[].embedded_origins` alone does not establish loading.
+  `loaded_embedded_origins` reports committed child URLs by origin and
+  `visible_embedded_origins` reports visible containers. Neither proves
+  the contents worked or that a user completed a check.
+* The guard covers browser-routed page requests, with redirect checks for
+  Chrome page and iframe targets. It does not govern all device traffic.
+  Browser-internal traffic, service-worker handling and independent sockets
+  can fall outside page routing. Use network controls for egress isolation.
+
 ## Optional machine setup
 
 The CLI and broker load `local/browser.mjs` when it exists. This is executable

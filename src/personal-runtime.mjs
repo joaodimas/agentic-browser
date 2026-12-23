@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { Runtime } from './runtime.mjs';
-import { allowedUrl, fail, privateDir, PERSONAL_PROFILE } from './common.mjs';
+import { fail, privateDir, PERSONAL_PROFILE } from './common.mjs';
 
 // The physical browser owns the persistent profile. Each lease sees a
 // separate Runtime session with just its pages, refs and download records.
@@ -61,15 +61,15 @@ export class PersonalRuntime extends Runtime {
     if (physical.initialPage && physical.initialPage.url() !== 'about:blank') await physical.initialPage.goto('about:blank');
     await physical.context.route('**/*', async route => {
       const req = route.request();
-      if (req.isNavigationRequest()) {
-        // Playwright can lack a frame for a popup's earliest request. Fail
-        // closed until its opener is known. Agents can use an owned new_tab.
-        let owner;
-        try { owner = await this.ownerOf(req.frame().page()); } catch {}
-        try { allowedUrl(req.url(), owner ? owner.origins : []); }
-        catch { await route.abort('blockedbyclient'); return; }
-      }
-      await route.continue();
+      // One shared profile, one policy per owning tab. Never union leases.
+      if (!req.isNavigationRequest() && req.serviceWorker?.()) return route.continue();
+      let owner;
+      try {
+        const page = req.frame().page();
+        owner = this.pageOwners.get(page);
+        if (!owner && req.isNavigationRequest()) owner = await this.ownerOf(page);
+      } catch { /* A popup can precede its frame. Fail closed for navigation. */ }
+      await this.routeRequest(route, owner);
     });
     physical.context.on('page', page => {
       void this.checkNewPage(page).catch(() => page.close().catch(() => {}));

@@ -55,8 +55,9 @@ export function load(file, fallback) {
   catch (e) { if (e.code === 'ENOENT') return fallback; throw e; }
 }
 export function normalizeOrigin(raw, { test = false } = {}) {
+  if (typeof raw !== 'string' || /[\\*\s?#@]/.test(raw)) fail('INVALID_ORIGIN', 'Supply a single exact origin.');
   let u; try { u = new URL(raw); } catch { fail('INVALID_ORIGIN', 'An exact HTTPS origin is required.'); }
-  if (u.username || u.password || u.hash || u.search || u.pathname !== '/') fail('INVALID_ORIGIN', 'Supply an origin only, without path, credentials, query or fragment.');
+  if (u.username || u.password || u.hash || u.search || u.pathname !== '/' || u.hostname.includes('*') || !/^https?:\/\/[^/]+\/?$/i.test(raw)) fail('INVALID_ORIGIN', 'Supply an origin only, without path, credentials, query or fragment.');
   if (u.protocol !== 'https:' && !(test && u.protocol === 'http:' && u.hostname === '127.0.0.1')) fail('INVALID_ORIGIN', 'Only HTTPS origins are allowed.');
   return u.origin;
 }

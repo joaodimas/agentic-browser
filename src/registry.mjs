@@ -34,6 +34,7 @@ export class Registry {
     const lease = p.lease;
     return { profile: p.profile, browser: this.runtime.has(p.profile) ? 'running' : 'stopped',
       state: p.state || 'idle', origins: p.origins, permanent_pin: p.permanentPin ?? null,
+      ...(lease?.embeddedOrigins && { embedded_origins: [...lease.embeddedOrigins] }),
       owner: lease ? { client: lease.client, owner: lease.owner, task: lease.task, expires_at: lease.pinned || p.permanentPin ? null : new Date(lease.expires).toISOString() } : null,
       pending_user_action: p.userAction || null, handoff_to: p.handoffTo || null,
       download_count: (p.downloads || []).length };
@@ -76,7 +77,7 @@ export class Registry {
     this.clearLease(p);
     this.log(p.profile, client, 'expire', 'stopped_owned_browser');
   }
-  async acquire({ profile, client, owner, task, origins = [], ttl_minutes = 30 }) {
+  async acquire({ profile, client, owner, task, origins = [], embedded_origins, ttl_minutes = 30 }) {
     return this.serial(profile, async () => {
       name(client);
       if (typeof owner !== 'string' || owner.length < 1 || owner.length > 160 || typeof task !== 'string' || !task.trim() || task.length > 200) fail('INVALID_OWNER', 'A stable task owner and a short, non-sensitive purpose are required.');
@@ -84,7 +85,19 @@ export class Registry {
       if (!Array.isArray(origins) || origins.length > 20)
         fail('INVALID_ORIGIN', 'Supply at most 20 exact HTTPS origins when restricting a browser.');
       const approved = [...new Set(origins.map(o => normalizeOrigin(o, { test: this.test })))];
+      let dependencies;
+      if (embedded_origins !== undefined) {
+        if (!approved.length || !Array.isArray(embedded_origins) || embedded_origins.length > 20)
+          fail('INVALID_ORIGIN', 'Resource scoping requires navigation origins and at most 20 exact embedded origins.');
+        dependencies = [...new Set(embedded_origins.map(o => normalizeOrigin(o, { test: this.test })))];
+        if (dependencies.some(o => approved.includes(o)))
+          fail('ORIGIN_OVERLAP', 'Embedded origins must be separate from navigation origins.');
+      }
       let p = this.records.profiles[profile];
+      // A scoped request must never silently inherit broader persistent permissions.
+      if (dependencies && p && (!this.runtime.shared || p.lease) &&
+          (!p.origins || p.origins.some(o => !approved.includes(o))))
+        fail('ORIGIN_CHANGE', 'Use a fresh task with the requested navigation scope.');
       if (!p || (this.runtime.shared && !p.lease)) {
         p = { profile, origins: approved.length ? approved : null, state: 'idle', downloads: p?.downloads ?? [] };
         this.records.profiles[profile] = p;
@@ -96,9 +109,15 @@ export class Registry {
         this.clearLease(p);
       }
       if (p.lease && !(p.state === 'agent_handoff' && p.handoffTo === client)) fail('BUSY', `Profile is owned by ${p.lease.client}/${p.lease.owner}; preserve its tabs and pending handoff.`);
+      if (p.lease) {
+        if (dependencies && JSON.stringify(dependencies) !== JSON.stringify(p.lease.embeddedOrigins))
+          fail('ORIGIN_CHANGE', 'A handoff cannot change the resource policy.');
+        dependencies = p.lease.embeddedOrigins;
+      }
       if (p.origins === null && approved.length) p.origins = approved;
       const token = crypto.randomBytes(32).toString('hex');
       p.lease = { client, owner, task, digest: hash(token), ttl: ttl_minutes * 60_000, expires: this.now() + ttl_minutes * 60_000, pinned: false };
+      if (dependencies) p.lease.embeddedOrigins = dependencies;
       p.state = 'owned'; p.handoffTo = null; p.userAction = null;
       delete p.handoffAt;
       delete p.lastViewerAt;
@@ -156,6 +175,10 @@ export class Registry {
         } else if (op === 'add_origins') {
           if (!Array.isArray(args.origins) || !args.origins.length || args.origins.length > 10) fail('INVALID_ORIGIN', 'Supply verified official sign-in origins.');
           const added = args.origins.map(o => normalizeOrigin(o, { test: this.test }));
+          if (lease.embeddedOrigins && p.state !== 'owned')
+            fail('HANDOFF_ACTIVE', 'Preserve scoped permissions during a handoff.');
+          if (added.some(o => lease.embeddedOrigins?.includes(o)))
+            fail('ORIGIN_OVERLAP', 'An embedded dependency cannot become a navigation origin on this lease.');
           if (p.origins !== null) p.origins = [...new Set([...p.origins, ...added])];
           this.persist(); result = this.publicRecord(p);
         } else {

@@ -50,7 +50,10 @@ absolute path of Node and its first argument to the absolute path of
    alone does not verify rendering. Reuse the same profile and owner on each call.
 4. Call `browser_release` for that profile and owner.
 
-Supply `origins` only when the task needs a restricted browser.
+Supply `origins` only when the task needs a restricted browser. To let a
+page load approved third-party resources while keeping navigation restricted,
+set [`embedded_origins`](docs/operations.md#scoped-page-resources) on a fresh
+task. Verify both lists in the result. Human verification stays in the viewer.
 
 The same workflow works from the CLI. Run `node src/cli.mjs help` for syntax.
 The [operations guide](docs/operations.md) has client registration commands and

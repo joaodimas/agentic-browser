@@ -42,6 +42,11 @@ function existingServices() {
     state: spawnSync('systemctl', ['--user','is-active',unit], { encoding:'utf8' }).stdout?.trim() || 'unknown' }));
 }
 async function dispatch(body) {
+  // A distinct wire operation makes new clients fail closed against older brokers.
+  if (body.operation === 'acquire_scoped') {
+    if (!Array.isArray(body.embedded_origins)) fail('INVALID_ORIGIN', 'Specify embedded_origins for this task.');
+    body = { ...body, operation: 'acquire' };
+  }
   if (personalMode) return dispatchPersonal(body);
   if (body.operation === 'inventory') { registry.log(null,name(body.client||'local'),'inventory','ok'); return { ...registry.inventory(), existing_services: existingServices(),
     private_viewer: config.viewer_url || `http://127.0.0.1:${WEB_PORT}/`,
