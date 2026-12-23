@@ -13,6 +13,11 @@ credential store for secrets. Start with inventory. When the operator has config
 it gives each task its own tabs while sharing site logins.
 Use a different named profile when an account or workflow needs isolation. Acquire with a
 stable owner/thread ID. Supply `origins` when the task needs a restricted browser.
+For a restricted task with independently approved embedded dependencies, supply
+`embedded_origins` at acquisition and check the returned lists before browsing.
+Use exact HTTPS origins. Never promote a blocked dependency to a navigation
+origin or automate a human check. If the policy is missing, stop. Preserve
+other leases. See the operations guide under Scoped page resources.
 For MCP profile tools, supply
 that same explicit `owner` on every call and after reconnection; CLI commands
 use `--owner`. Preserve browsers and sessions owned by other tasks.

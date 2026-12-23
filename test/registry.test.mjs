@@ -212,3 +212,61 @@ test('inventory carries client identity for private audit without task, lease or
   const client=new BrowserClient({client:'chatgpt',owner:'PRIVATE-OWNER',state:path.join(f.dir,'clients'),request:async body=>{observed=body;return {profiles:[]};}});
   await client.call('inventory');assert.deepEqual(observed,{operation:'inventory',client:'chatgpt'});
 });
+
+test('page dependencies must be exact, separately approved and scoped to a restricted lease', async t => {
+  const f = fixture(t), dep = 'https://assets.example';
+  for (const value of [null, dep, [false], ['*'], ['https://*.example'], ['https://one.example/*'],
+    ['https://one.example/path/..'], ['https://one.example?'], ['https://one.example#frag'],
+    ['https://u:p@one.example'], ['http://one.example'], Array(21).fill(dep)])
+    await assert.rejects(f.acquire({ embedded_origins: value }), { code: 'INVALID_ORIGIN' });
+  await assert.rejects(f.acquire({ origins: [], embedded_origins: [] }), { code: 'INVALID_ORIGIN' });
+  await assert.rejects(f.acquire({ embedded_origins: ['https://EXAMPLE.com:443/'] }), { code: 'ORIGIN_OVERLAP' });
+  const lease = await f.acquire({ embedded_origins: [dep + '/', dep] });
+  const args = { profile: 'fixture', token: lease.token };
+  assert.deepEqual(lease.origins, ['https://example.com']);
+  assert.deepEqual(lease.embedded_origins, [dep]);
+  await assert.rejects(f.registry.operation('add_origins', { ...args, origins: [dep] }), { code: 'ORIGIN_OVERLAP' });
+  const pending = await f.registry.operation('handoff', args);
+  assert.equal(pending.state, 'user_handoff');
+  assert.deepEqual(pending.embedded_origins, [dep]);
+  const restored = new Registry({ state: path.join(f.dir, 'state'), profileRoot: path.join(f.dir, 'profiles'), runtime: f.runtime });
+  assert.deepEqual(restored.inventory().profiles[0].embedded_origins, [dep]);
+  await assert.rejects(f.acquire({ embedded_origins: [] }), { code: 'BUSY' });
+  await f.registry.operation('resume', args);
+  await f.registry.operation('release', args);
+  assert.equal((await f.acquire()).embedded_origins, undefined);
+  const log = fs.readFileSync(path.join(f.dir, 'state', 'audit.jsonl'), 'utf8');
+  assert.equal(log.includes(dep) || log.includes(lease.token), false);
+});
+
+test('an agent handoff preserves the scoped list and does not silently broaden it', async t => {
+  const f = fixture(t), embedded_origins = ['https://assets.example'];
+  const { token } = await f.acquire({ embedded_origins });
+  await f.registry.operation('handoff', { profile: 'fixture', token, to_client: 'next-agent' });
+  const recipient = { client: 'next-agent', owner: 'next-task' };
+  await assert.rejects(f.acquire({ ...recipient, embedded_origins: [] }), { code: 'ORIGIN_CHANGE' });
+  const acquired = await f.acquire(recipient);
+  assert.deepEqual(acquired.embedded_origins, embedded_origins);
+  await assert.rejects(f.registry.operation('owned_status', { profile: 'fixture', token }), { code: 'NOT_OWNER' });
+});
+
+test('scoped acquisition cannot reuse an older broker or reconfigure a cached handoff', async t => {
+  const f = fixture(t);
+  const options = { client: 'test-agent', owner: 'task-one', state: path.join(f.dir, 'client') };
+  const input = { profile: 'fixture', task: 'Test', origins: ['https://example.com'], embedded_origins: ['https://assets.example'] };
+  const old = new BrowserClient({ ...options, request: async body => {
+    assert.equal(body.operation, 'acquire_scoped');
+    throw Object.assign(new Error('unsupported'), { code: 'UNKNOWN_OPERATION' });
+  } });
+  await assert.rejects(old.call('acquire', input), { code: 'UNKNOWN_OPERATION' });
+  const client = new BrowserClient({ ...options, request: args => args.operation === 'acquire_scoped'
+    ? f.registry.acquire(args) : f.registry.operation(args.operation, args) });
+  await client.call('acquire', input);
+  await client.call('handoff', { profile: 'fixture' });
+  for (const change of [{ embedded_origins: [] }, { origins: [] }, { embedded_origins: ['https://assets.example/path'] }])
+    await assert.rejects(client.call('acquire', { ...input, ...change }), { code: 'ORIGIN_CHANGE' });
+  const result = await client.call('acquire', input);
+  assert.equal(result.state, 'user_handoff');
+  assert.deepEqual(result.embedded_origins, input.embedded_origins);
+  assert.equal(Object.hasOwn(result, 'token'), false);
+});

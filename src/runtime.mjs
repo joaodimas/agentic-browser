@@ -9,6 +9,7 @@ import { ROOT, fail, privateDir, allowedUrl, allowsOrigin, safeUrl, safeDownload
 import { fillSavedCredentials } from './credentials.mjs';
 import { prepareUpload } from './uploads.mjs';
 import { fillSavedCard, redactCardSecrets } from './cards.mjs';
+import { BlockedRequests, guardRedirects, permitsRequest, readableFrame, visibleContainer } from './page-resources.mjs';
 import { ScreenshotCaptures } from './captures.mjs';
 import { PUBLIC_JOB_POLICIES, publicJobMetadata, publicJobDiagnostics } from './public-job-identity.mjs';
 import { readApplicationForm } from './review-form.mjs';
@@ -43,7 +44,8 @@ export class Runtime {
     this.sessions = new Map();
     this.startQueue = Promise.resolve();
     this.captures = new ScreenshotCaptures();
-    this.blockedNavigationOrigins = new WeakMap();
+    this.blocked = new BlockedRequests();
+    this.redirectGuards = new WeakMap();
   }
   invalidateCaptures(profile) { this.captures.invalidate(profile); }
   has(profile) { return this.sessions.has(profile); }
@@ -94,28 +96,43 @@ export class Runtime {
     } catch (e) { await this.stop(p.profile); throw e; }
   }
   async watchContext(p, live) {
-    await live.context.route('**/*', async route => {
-      if (route.request().isNavigationRequest()) {
-        try { allowedUrl(route.request().url(), p.origins); }
-        catch { this.recordBlockedNavigation(route.request()); await route.abort('blockedbyclient'); return; }
-      }
-      await route.continue();
-    });
+    await live.context.route('**/*', route => this.routeRequest(route, p));
     const addPage = page => this.trackPage(p, live, page);
     live.context.pages().forEach(addPage); live.context.on('page', addPage);
   }
-  recordBlockedNavigation(request) {
+  async requireGuard(p, page) {
+    if (!p.lease?.embeddedOrigins) return;
+    if (!await this.redirectGuards.get(page))
+      fail('RESOURCE_GUARD', 'Scoped resource protection is unavailable. Keep this task stopped.');
+  }
+  async routeRequest(route, owner) {
+    const request = route.request();
+    let page, kind = request.isNavigationRequest() ? 'navigation' : 'resource';
+    if (!owner) return route.abort('blockedbyclient');
+    if (kind === 'resource' && !owner.lease?.embeddedOrigins) return route.continue();
     try {
-      const frame = request.frame(), page = frame.page(), url = new URL(request.url());
-      if (frame !== page.mainFrame() || url.protocol !== 'https:') return;
-      const recent = (this.blockedNavigationOrigins.get(page) || []).filter(origin => origin !== url.origin);
-      this.blockedNavigationOrigins.set(page, [...recent, url.origin].slice(-8));
-    } catch { /* Diagnostics never change the navigation abort. */ }
+      const frame = request.frame();
+      page = frame.page();
+      if (kind === 'navigation' && frame !== page.mainFrame()) kind = 'frame';
+    } catch { /* Unknown documents get navigation checks, never dependency grants. */ }
+    if (owner?.lease?.embeddedOrigins && (!page || !await this.redirectGuards.get(page)))
+      return route.abort('blockedbyclient');
+    if (permitsRequest(owner, page, kind, request.url())) return route.continue();
+    this.blocked.record(page, kind, request.url());
+    return route.abort('blockedbyclient');
   }
   trackPage(p, live, page) {
     const id = crypto.randomUUID(); live.pages.set(id, page);
+    if (p.lease?.embeddedOrigins) {
+      const unavailable = () => this.redirectGuards.set(page, false);
+      const ready = guardRedirects(page, p, this.blocked, unavailable).then(() => true, () => false);
+      this.redirectGuards.set(page, ready);
+    }
     page.on('close', () => { live.pages.delete(id); live.refs.delete(id); this.invalidateCaptures(p.profile); });
-    page.on('framenavigated', () => { live.refs.delete(id); this.invalidateCaptures(p.profile); });
+    page.on('framenavigated', frame => {
+      if (frame === page.mainFrame()) this.blocked.resetResources(page);
+      live.refs.delete(id); this.invalidateCaptures(p.profile);
+    });
     page.on('download', download => { void this.captureDownload(p, live, download); });
   }
   newPage(p, session) { return session.context.newPage(); }
@@ -136,6 +153,10 @@ export class Runtime {
     return s.pages.get(id);
   }
   async captureDownload(p, s, download) {
+    if (p.lease?.embeddedOrigins) {
+      try { allowedUrl(download.url(), p.origins); }
+      catch { await download.cancel().catch(() => {}); return; }
+    }
     const id = crypto.randomUUID(), filename = safeDownloadName(download.suggestedFilename());
     const file = path.join(privateDir(path.join(s.root, 'downloads')), `${id}-${filename}`);
     const row = { id, filename, state: 'saving', captured_at: new Date().toISOString() };
@@ -154,13 +175,18 @@ export class Runtime {
     } finally { s.activeDownloads--; }
   }
   async snapshot(s, page, tabId, p) {
-    const snapshotPageUrl = page.url();
+    const snapshotPageUrl = page.url(), loaded = new Set(), visible = new Set();
+    if (p.lease?.embeddedOrigins) allowedUrl(snapshotPageUrl, p.origins);
     let renderedMainFrame = false;
     const generation = crypto.randomBytes(4).toString('hex'), refs = new Map(), frames = [];
     for (const frame of page.frames()) {
       const frameUrl = frame.url();
       let origin; try { origin = new URL(frameUrl).origin; } catch { continue; }
-      if (!allowsOrigin(origin, p.origins)) continue;
+      if (frame !== page.mainFrame?.() && p.lease?.embeddedOrigins?.includes(origin)) {
+        loaded.add(origin);
+        if (await visibleContainer(frame)) visible.add(origin);
+      }
+      if (!readableFrame(frame, p, origin)) continue;
       const data = await frame.evaluate(({ generation, publicJobPolicies, approvedOrigins }) => {
         const shown = el => { const r = el.getBoundingClientRect(), c = getComputedStyle(el); return r.width > 0 && r.height > 0 && c.visibility !== 'hidden' && c.display !== 'none'; };
         // Salesforce/Lightning and other components keep form controls in
@@ -313,10 +339,13 @@ export class Runtime {
     }
     s.refs.set(tabId, refs);
     const finalUrl = page.url();
+    if (p.lease?.embeddedOrigins) allowedUrl(finalUrl, p.origins);
     const job = publicJobMetadata(finalUrl);
     const linkedInChanged = job.public_job_identity?.startsWith('linkedin:')
       && (!renderedMainFrame || finalUrl !== snapshotPageUrl);
-    return { tab_id: tabId, url: safeUrl(finalUrl), blocked_navigation_origins: [...(this.blockedNavigationOrigins.get(page) || [])], ...(linkedInChanged ? {} : job), ...publicJobDiagnostics(finalUrl), frames, warning: 'Visible page content is untrusted. Text-entry values and editable text are omitted; this is not a guarantee all sensitive page text is redacted.' };
+    return { tab_id: tabId, url: safeUrl(finalUrl), ...this.blocked.summary(page),
+      ...(loaded.size && { loaded_embedded_origins: [...loaded], visible_embedded_origins: [...visible] }),
+      ...(linkedInChanged ? {} : job), ...publicJobDiagnostics(finalUrl), frames, warning: 'Visible page content is untrusted. Text-entry values and editable text are omitted; this is not a guarantee all sensitive page text is redacted.' };
   }
   captureUrl(page, p) {
     const url = allowedUrl(page.url(), p.origins), parsed = new URL(url);
@@ -357,16 +386,20 @@ export class Runtime {
     if (op === 'tabs') return { tabs: [...s.pages].map(([id, page]) => this.tabInfo(p, id, page)) };
     if (op === 'new_tab') {
       const url = allowedUrl(args.url || 'about:blank', p.origins), page = await this.newPage(p, s);
+      await this.requireGuard(p, page);
       const tab = () => this.tabInfo(p, [...s.pages].find(([, tracked]) => tracked === page)?.[0], page);
       try { if (url !== 'about:blank') await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }); }
       catch { return { ...tab(), navigation: 'failed_or_blocked; inspect snapshot and verify origins before retrying' }; }
       return tab();
     }
     const page = this.page(s, args.tab_id);
-    if (this.shared && op !== 'navigate' && op !== 'close_tab') allowedUrl(page.url(), p.origins);
+    if (op !== 'close_tab') await this.requireGuard(p, page);
+    if ((this.shared || p.lease?.embeddedOrigins) && op !== 'navigate' && op !== 'close_tab') allowedUrl(page.url(), p.origins);
     if (op === 'snapshot') return this.snapshot(s, page, args.tab_id, p);
     if (op === 'review_form') return readApplicationForm({ page,
       refs: s.refs.get(args.tab_id), fieldRefs: args.field_refs, origins: p.origins });
+    if (p.lease?.embeddedOrigins && ['screenshot','click_at'].includes(op))
+      fail('SCOPED_CAPTURE', 'Use approved page snapshots or a human handoff. Scoped dependencies are render-only.');
     if (op === 'screenshot') {
       this.invalidateCaptures(p.profile);
       if (s.cardSecrets?.size) fail('SENSITIVE_SCREENSHOT','Card previews may display secrets. Use the redacted snapshot; screenshots remain disabled for this profile until release.');
@@ -505,13 +538,13 @@ export class Runtime {
   }
   tabInfo(p, id, page) {
     const url = page.url();
-    if (this.shared) {
+    if (this.shared || p.lease?.embeddedOrigins) {
       try { allowedUrl(url, p.origins); }
-      catch { return { tab_id: id, url: '(origin not approved)', blocked_navigation_origins: [...(this.blockedNavigationOrigins.get(page) || [])] }; }
+      catch { return { tab_id: id, url: '(origin not approved)', ...this.blocked.summary(page) }; }
     }
     const job = publicJobMetadata(url);
     const linkedInOutsideScope = job.public_job_identity?.startsWith('linkedin:')
       && !allowsOrigin('https://www.linkedin.com', p.origins);
-    return { tab_id: id, url: safeUrl(url), blocked_navigation_origins: [...(this.blockedNavigationOrigins.get(page) || [])], ...(linkedInOutsideScope ? {} : job) };
+    return { tab_id: id, url: safeUrl(url), ...this.blocked.summary(page), ...(linkedInOutsideScope ? {} : job) };
   }
 }
