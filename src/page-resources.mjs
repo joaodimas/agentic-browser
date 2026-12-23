@@ -9,7 +9,7 @@ export function permitsRequest(owner, page, kind, url) {
     allowedUrl(url, owner.origins);
     return true;
   } catch { /* A dependency is not a fallback for a top-level request. */ }
-  if (kind === 'navigation' || !owner.lease?.embeddedOrigins) return false;
+  if (!['frame', 'resource'].includes(kind) || !owner.lease?.embeddedOrigins) return false;
   try {
     const top = allowedUrl(page.url(), owner.origins);
     if (top === 'about:blank') return false;

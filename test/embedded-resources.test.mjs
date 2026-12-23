@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { PersonalRuntime } from '../src/personal-runtime.mjs';
 import { test } from 'node:test';
 import fs from 'node:fs';
 import http from 'node:http';
 import { chromium } from 'playwright';
+import { PersonalRuntime } from '../src/personal-runtime.mjs';
 import { Runtime } from '../src/runtime.mjs';
 import { BlockedRequests, permitsRequest, readableFrame } from '../src/page-resources.mjs';
 
@@ -26,6 +26,7 @@ test('dependencies require both an approved parent and that exact page owner', (
       assert.equal(permitsRequest(a, { url: () => top }, kind, dependency), false);
   }
   assert.equal(permitsRequest(a, page, 'navigation', dependency), false);
+  assert.equal(permitsRequest(a, page, 'unknown', dependency), false);
   assert.equal(permitsRequest(undefined, page, 'navigation', dependency), false);
   assert.equal(permitsRequest(undefined, page, 'resource', dependency), false);
   assert.equal(permitsRequest({ origins: [site] }, page, 'frame', dependency), false);
@@ -112,6 +113,11 @@ test('Chrome renders an approved frame and script, never grants controls or foll
   assert.deepEqual(snapshot.frames[0].controls.map(c => c.label), ['Direct']);
   for (const op of ['navigate', 'new_tab']) await assert.rejects(call(op, { url: assets }), { code: 'URL_BLOCKED' });
   for (const op of ['screenshot', 'click_at']) await assert.rejects(call(op), { code: 'SCOPED_CAPTURE' });
+  const failed = page.waitForEvent('requestfailed', {
+    predicate: request => request.url() === assets + '/direct', timeout: 5000,
+  });
+  await call('click', { ref: snapshot.frames[0].controls[0].ref });
+  assert.match((await failed).failure().errorText, /BLOCKED_BY_CLIENT/);
   await assert.rejects(call('navigate', { url: origin + '/jump' }), { code: 'NAVIGATION_FAILED' });
   assert.deepEqual(requests.sort(), ['asset/frame', 'asset/jump', 'asset/script']);
 });
@@ -158,4 +164,32 @@ test('two owners in one personal browser cannot borrow an embedded origin or rea
   assert.equal(restricted.loaded_embedded_origins, undefined);
   assert.doesNotMatch(JSON.stringify([allowed, restricted]), /UNREADABLE/);
   assert.deepEqual(hits.sort(), ['/a', '/jump']);
+});
+
+test('a scoped snapshot drops a child that navigates during the read and invalidates a stale top page', async () => {
+  const session = { refs: new Map() }, profile = task([dependency]);
+  const runtime = new Runtime();
+  let url = site + '/page', childUrl = site + '/child';
+  const main = { url: () => url, parentFrame: () => null,
+    evaluate: async () => ({ text: 'approved', controls: [] }) };
+  const child = { url: () => childUrl, parentFrame: () => main,
+    evaluate: async () => {
+      childUrl = dependency + '/private';
+      return { text: 'PRIVATE', controls: [] };
+    } };
+  const page = { url: () => url, mainFrame: () => main, frames: () => [main, child] };
+  const result = await runtime.snapshot(session, page, 'tab', profile);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE/);
+  assert.equal(result.frames.length, 1);
+  main.evaluate = async () => { url = site + '/other'; return { text: 'stale', controls: [] }; };
+  await assert.rejects(runtime.snapshot(session, page, 'tab', profile), { code: 'STALE_SNAPSHOT' });
+  assert.equal(session.refs.has('tab'), false);
+});
+
+test('scoped captures cancel downloads from dependency hosts before recording a filename', async () => {
+  let cancelled = false;
+  const fake = { url: () => dependency + '/file', cancel: async () => { cancelled = true; },
+    suggestedFilename: () => assert.fail('Dependency filename was requested') };
+  await new Runtime().captureDownload(task([dependency]), {}, fake);
+  assert.equal(cancelled, true);
 });

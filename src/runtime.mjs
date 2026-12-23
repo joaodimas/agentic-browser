@@ -175,19 +175,29 @@ export class Runtime {
     } finally { s.activeDownloads--; }
   }
   async snapshot(s, page, tabId, p) {
-    const snapshotPageUrl = page.url(), loaded = new Set(), visible = new Set();
-    if (p.lease?.embeddedOrigins) allowedUrl(snapshotPageUrl, p.origins);
+    const snapshotPageUrl = page.url(), embedded = p.lease?.embeddedOrigins;
+    const loaded = new Set(), visible = new Set();
+    if (embedded) {
+      s.refs.delete(tabId);
+      allowedUrl(snapshotPageUrl, p.origins);
+    }
     let renderedMainFrame = false;
     const generation = crypto.randomBytes(4).toString('hex'), refs = new Map(), frames = [];
     for (const frame of page.frames()) {
       const frameUrl = frame.url();
       let origin; try { origin = new URL(frameUrl).origin; } catch { continue; }
-      if (frame !== page.mainFrame?.() && p.lease?.embeddedOrigins?.includes(origin)) {
-        loaded.add(origin);
-        if (await visibleContainer(frame)) visible.add(origin);
+      if (embedded?.includes(origin) && frame !== page.mainFrame()) {
+        const shown = await visibleContainer(frame);
+        if (frame.url() === frameUrl) {
+          loaded.add(origin);
+          if (shown) visible.add(origin);
+        }
+        continue;
       }
       if (!readableFrame(frame, p, origin)) continue;
-      const data = await frame.evaluate(({ generation, publicJobPolicies, approvedOrigins }) => {
+      const data = await frame.evaluate(({ generation, publicJobPolicies, approvedOrigins, expectedOrigin }) => {
+        // A frame can commit a new document while the browser is scheduling this evaluation.
+        if (expectedOrigin && location.origin !== expectedOrigin) return null;
         const shown = el => { const r = el.getBoundingClientRect(), c = getComputedStyle(el); return r.width > 0 && r.height > 0 && c.visibility !== 'hidden' && c.display !== 'none'; };
         // Salesforce/Lightning and other components keep form controls in
         // open shadow roots. Traverse those roots without exposing text-entry values.
@@ -324,7 +334,9 @@ export class Runtime {
           catch { return null; }
         }).filter(Boolean))];
         return { text: chunks.join('\n').slice(0, 32_000), controls, embedded_origins };
-      }, { generation: generation + '-' + frames.length, publicJobPolicies: PUBLIC_JOB_POLICIES, approvedOrigins: p.origins });
+      }, { generation: generation + '-' + frames.length, publicJobPolicies: PUBLIC_JOB_POLICIES,
+        approvedOrigins: p.origins, expectedOrigin: embedded ? origin : null });
+      if (!data || (embedded && (frame.url() !== frameUrl || !readableFrame(frame, p, origin)))) continue;
       if (frame === page.mainFrame?.() && frameUrl === snapshotPageUrl) renderedMainFrame = true;
       data.text=redactCardSecrets(data.text,s.cardSecrets);
       for (const c of data.controls) {
@@ -337,9 +349,10 @@ export class Runtime {
       }
       frames.push({ origin, url: safeUrl(frameUrl), text: data.text, controls: data.controls, embedded_origins: data.embedded_origins });
     }
-    s.refs.set(tabId, refs);
     const finalUrl = page.url();
-    if (p.lease?.embeddedOrigins) allowedUrl(finalUrl, p.origins);
+    if (embedded && finalUrl !== snapshotPageUrl)
+      fail('STALE_SNAPSHOT', 'The page changed during inspection. Read a new snapshot.');
+    s.refs.set(tabId, refs);
     const job = publicJobMetadata(finalUrl);
     const linkedInChanged = job.public_job_identity?.startsWith('linkedin:')
       && (!renderedMainFrame || finalUrl !== snapshotPageUrl);
