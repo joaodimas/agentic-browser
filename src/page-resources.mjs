@@ -1,10 +1,10 @@
 import { PublicDestinations } from './public-address.mjs';
-import { allowedUrl, allowsOrigin } from './common.mjs';
+import { allowedUrl, allowsOrigin, fail } from './common.mjs';
 
 // Navigation origins are the only origins the agent may operate on. Opt-in
 // dependencies may render *under* an approved page, never as that page.
 export function permitsRequest(owner, page, kind, url) {
-  if (!owner || owner.lease?.pageResources) return false; // public mode requires the asynchronous address check
+  if (!owner || owner.publicOnly || owner.lease?.pageResources) return false; // public mode requires the asynchronous address check
   if (kind === 'resource' && !owner.lease?.embeddedOrigins) return true;
   try {
     allowedUrl(url, owner.origins);
@@ -19,22 +19,70 @@ export function permitsRequest(owner, page, kind, url) {
   } catch { return false; }
 }
 
-// No agent operation calls this to request a URL. Only intercepted browser
-// requests can use the extra permission, and only under an approved document.
+// A public-web grant is separate from a resource grant. Neither is ever
+// represented by null (unrestricted origins). Records are local to a single
+// tab and lease. Only a permitted top-level network request earns an entry.
 const policies = new WeakMap();
+const documents = new WeakMap();
+function policy(lease) {
+  if (!policies.has(lease)) policies.set(lease, new PublicDestinations());
+  return policies.get(lease);
+}
+
+function webLease(owner) {
+  return owner.lease?.navigation === 'public_https' && owner.lease.pageResources === 'public_https' &&
+    Array.isArray(owner.origins) && owner.origins.length === 0;
+}
+
+// Narrow every read or action to the current document. A loaded third party
+// never becomes an agent-controlled frame, even if visited in a different tab.
+export function scopeForPage(owner, page) {
+  if (!webLease(owner)) return owner;
+  const record = documents.get(page);
+  if (record?.lease !== owner.lease) return owner;
+  try {
+    const { origin, protocol } = new URL(page.url());
+    if (protocol === 'https:' && record.origins.has(origin)) return { ...owner, origins: [origin] };
+  } catch { /* No document scope. */ }
+  return owner;
+}
+
+// Reject a bad target before even creating a new tab. The actual outgoing
+// request and each redirect are checked independently at the network boundary.
+export async function navigationTarget(owner, raw) {
+  if (raw === 'about:blank' || !webLease(owner)) return allowedUrl(raw, owner.origins);
+  const lease = owner.lease;
+  if (typeof raw !== 'string' || !await policy(lease).allows(raw) || owner.lease !== lease)
+    fail('URL_BLOCKED', 'A publicly reachable HTTPS destination is required.');
+  return new URL(raw).href;
+}
+
 export async function permitsBrowserRequest(owner, page, kind, raw) {
   if (!owner?.lease?.pageResources) return permitsRequest(owner, page, kind, raw);
   const lease = owner.lease;
-  if (lease.pageResources !== 'public_https' || !Array.isArray(owner.origins) || !owner.origins.length) return false;
+  const web = webLease(owner);
+  if (lease.pageResources !== 'public_https' || !Array.isArray(owner.origins) ||
+      (!web && (!owner.origins.length || lease.navigation !== undefined))) return false;
   try {
     const main = kind === 'navigation';
     if (!main && !['frame', 'resource'].includes(kind)) return false;
-    if (main) allowedUrl(raw, owner.origins);
-    const parent = () => allowedUrl(page.url(), owner.origins);
-    if (!main && parent() === 'about:blank') return false;
-    if (!policies.has(lease)) policies.set(lease, new PublicDestinations());
-    if (!await policies.get(lease).allows(raw)) return false;
-    return owner.lease === lease && (main || parent() !== 'about:blank');
+    if (main && !web) allowedUrl(raw, owner.origins);
+    const parent = () => allowedUrl(page.url(), scopeForPage(owner, page).origins);
+    const from = main ? null : parent();
+    if (from === 'about:blank' || !await policy(lease).allows(raw) || owner.lease !== lease) return false;
+    if (!main) return from === parent();
+    if (web) {
+      let record = documents.get(page);
+      if (record?.lease !== lease) {
+        record = { lease, origins: new Set() };
+        documents.set(page, record);
+      }
+      const origin = new URL(raw).origin;
+      record.origins.delete(origin);
+      record.origins.add(origin);
+      if (record.origins.size > 64) record.origins.delete(record.origins.values().next().value);
+    }
+    return true;
   } catch { return false; }
 }
 

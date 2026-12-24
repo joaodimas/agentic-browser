@@ -51,7 +51,13 @@ function existingServices() {
 }
 async function dispatch(body) {
   // A distinct wire operation makes new clients fail closed against older brokers.
-  if (body.operation === 'acquire_public_https') {
+  if (body.operation === 'acquire_public_web') {
+    if (!publicTask || body.navigation !== 'public_https' || body.page_resources !== 'public_https')
+      fail('RESOURCE_AUTHORIZATION', 'Public navigation requires both explicit modes and a dedicated broker.');
+    body = { ...body, operation: 'acquire' };
+  } else if (body.navigation !== undefined) {
+    fail('RESOURCE_AUTHORIZATION', 'Use the dedicated public navigation operation.');
+  } else if (body.operation === 'acquire_public_https') {
     if (body.page_resources !== 'public_https') fail('RESOURCE_AUTHORIZATION', 'Explicit public HTTPS mode required.');
     body = { ...body, operation: 'acquire' };
   }

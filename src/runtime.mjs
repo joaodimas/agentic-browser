@@ -9,7 +9,7 @@ import { ROOT, fail, privateDir, allowedUrl, allowsOrigin, safeUrl, safeDownload
 import { fillSavedCredentials } from './credentials.mjs';
 import { prepareUpload } from './uploads.mjs';
 import { fillSavedCard, redactCardSecrets } from './cards.mjs';
-import { BlockedRequests, guardRedirects, permitsBrowserRequest, readableFrame, visibleContainer } from './page-resources.mjs';
+import { BlockedRequests, guardRedirects, navigationTarget, permitsBrowserRequest, readableFrame, scopeForPage, visibleContainer } from './page-resources.mjs';
 import { ScreenshotCaptures } from './captures.mjs';
 import { PUBLIC_JOB_POLICIES, publicJobMetadata, publicJobDiagnostics } from './public-job-identity.mjs';
 import { readApplicationForm } from './review-form.mjs';
@@ -112,7 +112,7 @@ export class Runtime {
   async routeRequest(route, owner) {
     const request = route.request();
     let page, kind = request.isNavigationRequest() ? 'navigation' : 'resource';
-    if (!owner) return route.abort('blockedbyclient');
+    if (!owner || (owner.publicOnly && !owner.lease?.pageResources)) return route.abort('blockedbyclient');
     if (kind === 'resource' && !owner.lease?.embeddedOrigins) return route.continue();
     try {
       const frame = request.frame();
@@ -137,7 +137,7 @@ export class Runtime {
       if (frame === page.mainFrame()) this.blocked.resetResources(page);
       live.refs.delete(id); this.invalidateCaptures(p.profile);
     });
-    page.on('download', download => { void this.captureDownload(p, live, download); });
+    page.on('download', download => { void this.captureDownload(scopeForPage(p, page), live, download); });
   }
   newPage(p, session) { return session.context.newPage(); }
   async stop(profile) {
@@ -407,7 +407,7 @@ export class Runtime {
     if (!['tabs','snapshot','review_form','screenshot','downloads','artifact','click_at'].includes(op)) this.invalidateCaptures(p.profile);
     if (op === 'tabs') return { tabs: [...s.pages].map(([id, page]) => this.tabInfo(p, id, page)) };
     if (op === 'new_tab') {
-      const url = allowedUrl(args.url || 'about:blank', p.origins), page = await this.newPage(p, s);
+      const url = await navigationTarget(p, args.url || 'about:blank'), page = await this.newPage(p, s);
       await this.requireGuard(p, page);
       const tab = () => this.tabInfo(p, [...s.pages].find(([, tracked]) => tracked === page)?.[0], page);
       try { if (url !== 'about:blank') await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }); }
@@ -416,7 +416,15 @@ export class Runtime {
     }
     const page = this.page(s, args.tab_id);
     if (op !== 'close_tab') await this.requireGuard(p, page);
-    if ((this.shared || p.lease?.embeddedOrigins) && op !== 'navigate' && op !== 'close_tab') allowedUrl(page.url(), p.origins);
+    if (op === 'navigate') {
+      const url = await navigationTarget(p, args.url);
+      try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }); }
+      catch { fail('NAVIGATION_FAILED', 'Navigation failed or reached a blocked destination. Inspect the page before retrying.'); }
+      allowedUrl(page.url(), scopeForPage(p, page).origins);
+      return { tab_id: args.tab_id, url: safeUrl(page.url()) };
+    }
+    p = scopeForPage(p, page);
+    if ((this.shared || p.lease?.embeddedOrigins) && op !== 'close_tab') allowedUrl(page.url(), p.origins);
     if (op === 'snapshot') return this.snapshot(s, page, args.tab_id, p);
     if (p.lease?.pageResources) {
       const refs = s.refs.get(args.tab_id);
@@ -476,13 +484,6 @@ export class Runtime {
       this.invalidateCaptures(p.profile); s.refs.delete(args.tab_id);
       await page.mouse.click(args.x, args.y);
       return { clicked: true, instruction: 'Single-use screenshot point clicked. Inspect a fresh snapshot before another action; do not replay an uncertain click.' };
-    }
-    if (op === 'navigate') {
-      const url = allowedUrl(args.url, p.origins);
-      try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }); }
-      catch { fail('NAVIGATION_FAILED', 'Navigation failed or reached an undeclared origin. Inspect the page; do not blindly retry a submitted action.'); }
-      allowedUrl(page.url(), p.origins);
-      return { tab_id: args.tab_id, url: safeUrl(page.url()) };
     }
     if (op === 'close_tab') { await page.close(); return { closed: args.tab_id }; }
     if (op === 'scroll') {
@@ -572,6 +573,7 @@ export class Runtime {
     fail('UNKNOWN_OPERATION', 'Unsupported browser operation.');
   }
   tabInfo(p, id, page) {
+    p = scopeForPage(p, page);
     const url = page.url();
     if (this.shared || p.lease?.embeddedOrigins) {
       try { allowedUrl(url, p.origins); }

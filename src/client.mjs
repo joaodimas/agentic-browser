@@ -38,8 +38,10 @@ export class BrowserClient {
       if (leases[args.profile]) {
         try {
           const active = await this.request({ ...args, operation: 'owned_status', client: this.client, owner: this.owner, token: leases[args.profile] });
-          if (args.page_resources !== active.page_resources ||
-              (active.page_resources && (args.embedded_origins !== undefined || !sameOrigins(args.origins, active.origins))))
+          if (args.page_resources !== active.page_resources || args.navigation !== active.navigation ||
+              (active.navigation && args.task !== active.owner?.task) ||
+              (active.page_resources && (args.embedded_origins !== undefined ||
+                !sameOrigins(args.origins === undefined && active.navigation ? [] : args.origins, active.origins))))
             fail('ORIGIN_CHANGE', 'The active task has a different rendering grant.');
           if (args.embedded_origins !== undefined &&
               (!sameOrigins(args.origins, active.origins) || !sameOrigins(args.embedded_origins, active.embedded_origins)))
@@ -48,7 +50,8 @@ export class BrowserClient {
         }
         catch (e) { if (!['NOT_OWNER', 'LEASE_EXPIRED'].includes(e.code)) throw e; delete leases[args.profile]; save(this.cache, leases); }
       }
-      const op = args.page_resources !== undefined ? 'acquire_public_https'
+      const op = args.navigation !== undefined ? 'acquire_public_web'
+        : args.page_resources !== undefined ? 'acquire_public_https'
         : args.embedded_origins === undefined ? operation : 'acquire_scoped';
       const result = await this.request({ ...args, operation: op, client: this.client, owner: this.owner });
       leases[args.profile] = result.token; save(this.cache, leases);

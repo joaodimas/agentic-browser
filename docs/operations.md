@@ -613,6 +613,66 @@ agentic-browser acquire reading-task --client agent --owner TASK-ID \
   Browser-internal traffic, service-worker handling and independent sockets
   can fall outside page routing. Use network controls for egress isolation.
 
+## Owner-approved public HTTPS navigation
+
+For a task that needs ordinary public links and sign-in redirects, an
+operator can grant public HTTPS navigation and resource loading together.
+The grant names one owner, one client, one fresh profile and one task.
+Neither a shared sign-in nor another live lease can inherit this mode.
+This affects browser reachability only. Confirm that a sign-in destination
+belongs to the intended service before entering anything. Follow the user's
+limits on data disclosure, uploads, consent and communication. A redirect
+does not authorize any of these actions.
+
+Start the following in a private shell from the matching release directory.
+Use an unused loopback port and new directories for each task. Keep these
+variables out of the main broker and shared shell configuration.
+
+```sh
+umask 077
+work=$(mktemp -d)
+export AGENTIC_BROWSER_STATE_DIR="$work/state"
+export AGENTIC_BROWSER_PROFILE_DIR="$work/profiles"
+export AGENTIC_BROWSER_CONFIG_DIR="$work/config"
+export AGENTIC_BROWSER_PERSONAL_SOCKET="$work/no-personal.sock"
+export AGENTIC_BROWSER_WEB_PORT=19843
+export AGENTIC_BROWSER_LOCAL_SETUP=0
+AGENTIC_BROWSER_PUBLIC_HTTPS_TASK='{"profile":"public-demo","client":"local","owner":"docs-demo","task":"Read public pages","navigation":"public_https"}' \
+  node src/daemon.mjs &
+broker=$!
+# Wait for the dedicated broker socket, then use the same shell and release.
+node src/cli.mjs inventory --client local
+node src/cli.mjs acquire public-demo --client local --owner docs-demo \
+  --json '{"task":"Read public pages","navigation":"public_https","page_resources":"public_https"}'
+node src/cli.mjs tabs public-demo --client local --owner docs-demo
+```
+
+Verify the exact owner and task, both public HTTPS flags and an empty
+`origins` list. A distinct acquisition operation prevents an older broker
+from granting a different policy. Omit `origins` and `embedded_origins`.
+The client cannot switch modes, add destinations to the lease, pin the
+profile or transfer control to another agent. After a human handoff, wait
+for the person to return control before resuming the same lease. Finish
+with `release`, verify the browser stopped, then stop only this instance.
+To roll back, stop offering the new mode for future tasks. Leave existing
+sessions alone until each owner finishes.
+
+* Navigation, page loads and each intercepted redirect hop require public
+  HTTPS destinations. URL credentials, local interfaces, private or
+  special-use addresses, unresolved names and mixed public/private DNS
+  answers are rejected. Diagnostics retain origins without query strings.
+* Agent controls follow the current top-level document. Only its own
+  origin is readable, including frames with a same-origin ancestor chain.
+  Other frames can render. Screenshots and coordinate clicks stay disabled.
+  There is no new general request, script, cookie or storage operation.
+  Browser TLS, CSP and same-origin checks remain in force. Credential
+  matching and human verification rules still apply.
+* As with public rendering, the broker checks system DNS at request time.
+  Chrome resolves independently. This does not pin DNS or replace network
+  isolation. Service workers and browser-internal traffic can fall outside
+  page routing. Keep host egress protections in place. Use exact-origin mode
+  when a task must stay within a fixed set of sites.
+
 ## Owner-approved public HTTPS rendering
 
 Use `page_resources: "public_https"` when the owner authorizes a **new
