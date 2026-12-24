@@ -56,7 +56,9 @@ set [`embedded_origins`](docs/operations.md#scoped-page-resources) on a fresh
 task. Verify both lists in the result. For a new isolated task, the owner
 can instead approve [public HTTPS rendering](docs/operations.md#owner-approved-public-https-rendering)
 once. This lets Chrome load public page dependencies while agent navigation,
-reading and control stay restricted. Human verification stays in the viewer.
+reading and control stay restricted. For tasks that also need to follow
+public links or sign-in redirects, the owner can grant [public HTTPS navigation](docs/operations.md#owner-approved-public-https-navigation)
+to a fresh, dedicated session. Human verification stays in the viewer.
 
 The same workflow works from the CLI. Run `node src/cli.mjs help` for syntax.
 The [operations guide](docs/operations.md) has client registration commands and
