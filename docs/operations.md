@@ -613,6 +613,67 @@ agentic-browser acquire reading-task --client agent --owner TASK-ID \
   Browser-internal traffic, service-worker handling and independent sockets
   can fall outside page routing. Use network controls for egress isolation.
 
+## Owner-approved public HTTPS rendering
+
+Use `page_resources: "public_https"` when the owner authorizes a **new
+isolated task** to render ordinary public HTTPS pages. The owner approves
+the task, its agent and its exact navigation origins. The browser can then
+load public scripts, images, styles, fonts, frames and page-initiated
+requests without a list of asset hosts. Third-party scripts run with the
+embedding page's privileges. Use this mode only for pages the owner trusts.
+
+Start a dedicated broker with an unused loopback viewer port and empty,
+private state and profile directories. Use a fresh name. The operator
+supplies a single grant to that process. Do not add it to shared shell
+startup files or an existing service. The client must separately request
+the mode. For example, choose an unused port and run the following in a
+private shell from the release directory.
+
+```sh
+umask 077
+work=$(mktemp -d)
+export AGENTIC_BROWSER_STATE_DIR="$work/state"
+export AGENTIC_BROWSER_PROFILE_DIR="$work/profiles"
+export AGENTIC_BROWSER_CONFIG_DIR="$work/config"
+export AGENTIC_BROWSER_PERSONAL_SOCKET="$work/no-personal.sock"
+export AGENTIC_BROWSER_WEB_PORT=19842
+export AGENTIC_BROWSER_LOCAL_SETUP=0
+AGENTIC_BROWSER_PUBLIC_HTTPS_TASK='{"profile":"docs-test","client":"local","owner":"docs-demo","origins":["https://example.com"]}' \
+  node src/daemon.mjs &
+broker=$!
+# Wait for the private socket to become ready. Use the same shell for the client.
+node src/cli.mjs inventory --client local
+node src/cli.mjs acquire docs-test --client local --owner docs-demo \
+  --json '{"task":"Read an approved page","origins":["https://example.com"],"page_resources":"public_https"}'
+```
+
+Verify the exact owner, origins and `page_resources` in the acquisition
+response before navigating. Keep the same broker and client throughout.
+Release only after all work and human handoffs finish. Verify an empty,
+stopped inventory before terminating that dedicated broker process.
+
+* No wildcard navigation, `embedded_origins`, shared profile, reused
+  browser, owner transfer or later origin expansion is accepted. A client
+  with a different task must acquire its own isolated instance. Old
+  versions may drop unknown fields. Use the matching release client.
+* Only the browser's resource path gets the additional permission.
+  A page or frame redirect is checked at its new destination. Top-level
+  navigation always requires an approved origin. An unapproved child
+  and its descendants provide no agent text, controls, screenshots,
+  coordinate clicks, or downloads. Visibility describes only the frame
+  container on the approved page. There is no new agent HTTP or script
+  operation. Leave human checks to the person in the private viewer.
+* Address checks reject non-HTTPS, URL credentials, special-use IPs,
+  local interface addresses, unresolved names and mixed public/private
+  DNS results. Separate WebSocket connections are outside this mode.
+  Redirects repeat the checks. The broker never substitutes a response,
+  overrides certificates, changes origins or grants site permissions.
+* The resolver checks are a preflight for browser-routed requests.
+  Chrome performs its own resolution and enforces its normal TLS,
+  mixed-content, CSP, same-origin and Local Network Access rules.
+  This does not pin DNS, cover all browser-internal or service-worker
+  traffic, or replace a network firewall. Keep network isolation in place.
+
 ## Optional machine setup
 
 The CLI and broker load `local/browser.mjs` when it exists. This is executable

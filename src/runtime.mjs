@@ -9,7 +9,7 @@ import { ROOT, fail, privateDir, allowedUrl, allowsOrigin, safeUrl, safeDownload
 import { fillSavedCredentials } from './credentials.mjs';
 import { prepareUpload } from './uploads.mjs';
 import { fillSavedCard, redactCardSecrets } from './cards.mjs';
-import { BlockedRequests, guardRedirects, permitsRequest, readableFrame, visibleContainer } from './page-resources.mjs';
+import { BlockedRequests, guardRedirects, permitsBrowserRequest, readableFrame, visibleContainer } from './page-resources.mjs';
 import { ScreenshotCaptures } from './captures.mjs';
 import { PUBLIC_JOB_POLICIES, publicJobMetadata, publicJobDiagnostics } from './public-job-identity.mjs';
 import { readApplicationForm } from './review-form.mjs';
@@ -96,6 +96,10 @@ export class Runtime {
     } catch (e) { await this.stop(p.profile); throw e; }
   }
   async watchContext(p, live) {
+    if (p.lease?.pageResources) {
+      // Separate sockets are not part of a public HTTPS grant.
+      await live.context.routeWebSocket('**/*', socket => socket.close());
+    }
     await live.context.route('**/*', route => this.routeRequest(route, p));
     const addPage = page => this.trackPage(p, live, page);
     live.context.pages().forEach(addPage); live.context.on('page', addPage);
@@ -117,7 +121,7 @@ export class Runtime {
     } catch { /* Unknown documents get navigation checks, never dependency grants. */ }
     if (owner?.lease?.embeddedOrigins && (!page || !await this.redirectGuards.get(page)))
       return route.abort('blockedbyclient');
-    if (permitsRequest(owner, page, kind, request.url())) return route.continue();
+    if (await permitsBrowserRequest(owner, page, kind, request.url())) return route.continue();
     this.blocked.record(page, kind, request.url());
     return route.abort('blockedbyclient');
   }
@@ -186,7 +190,12 @@ export class Runtime {
     for (const frame of page.frames()) {
       const frameUrl = frame.url();
       let origin; try { origin = new URL(frameUrl).origin; } catch { continue; }
-      if (embedded?.includes(origin) && frame !== page.mainFrame()) {
+      const publicFrame = p.lease?.pageResources && origin.startsWith('https://') && !allowsOrigin(origin, p.origins);
+      if ((publicFrame || embedded?.includes(origin)) && frame !== page.mainFrame()) {
+        if (publicFrame) {
+          const parent = frame.parentFrame();
+          if (!parent || !readableFrame(parent, p, new URL(parent.url()).origin)) continue;
+        }
         const shown = await visibleContainer(frame);
         if (frame.url() === frameUrl) {
           loaded.add(origin);
@@ -239,7 +248,7 @@ export class Runtime {
         const standard = roots.flatMap(root => [...root.querySelectorAll(selector)]);
         const controls = []; let n = 0;
         for (const el of [...standard, ...icons]) {
-          if (!shown(el)) continue;
+          if (!shown(el) || (expectedOrigin && el.matches('iframe,frame,object,embed'))) continue;
           const ref = `${generation}-${n++}`; el.setAttribute('data-agentic-browser-ref', ref);
           const labels = el.labels ? [...el.labels].map(l => l.innerText).join(' ') : '';
           const editable = el.closest('[contenteditable=true],textarea');
@@ -409,6 +418,13 @@ export class Runtime {
     if (op !== 'close_tab') await this.requireGuard(p, page);
     if ((this.shared || p.lease?.embeddedOrigins) && op !== 'navigate' && op !== 'close_tab') allowedUrl(page.url(), p.origins);
     if (op === 'snapshot') return this.snapshot(s, page, args.tab_id, p);
+    if (p.lease?.pageResources) {
+      const refs = s.refs.get(args.tab_id);
+      for (const [key, ref] of refs || []) {
+        if (ref.snapshotPageUrl !== page.url() || ref.snapshotUrl !== ref.frame.url() ||
+            !readableFrame(ref.frame, p, new URL(ref.frame.url()).origin)) refs.delete(key);
+      }
+    }
     if (op === 'review_form') return readApplicationForm({ page,
       refs: s.refs.get(args.tab_id), fieldRefs: args.field_refs, origins: p.origins });
     if (p.lease?.embeddedOrigins && ['screenshot','click_at'].includes(op))
@@ -471,7 +487,13 @@ export class Runtime {
     if (op === 'close_tab') { await page.close(); return { closed: args.tab_id }; }
     if (op === 'scroll') {
       if (!Number.isInteger(args.y) || Math.abs(args.y) > 4000) fail('INVALID_SCROLL', 'Scroll y must be an integer between −4000 and 4000.');
-      await page.mouse.wheel(0, args.y); return { scrolled: true };
+      if (p.lease?.pageResources) {
+        // An unscoped pointer wheel can scroll a cross-origin frame under the cursor.
+        await page.mainFrame().evaluate(({ y, origins }) => {
+          if (origins.includes(location.origin)) window.scrollBy(0, y);
+        }, { y: args.y, origins: p.origins });
+      } else await page.mouse.wheel(0, args.y);
+      return { scrolled: true };
     }
     if (op === 'card_fill') {
       if (!!args.expiry_ref === !!(args.month_ref && args.year_ref) || (!args.expiry_ref && (!args.month_ref || !args.year_ref))) fail('CARD_FORM','Supply combined expiry_ref or separate month_ref and year_ref.');
