@@ -53,7 +53,10 @@ absolute path of Node and its first argument to the absolute path of
 Supply `origins` only when the task needs a restricted browser. To let a
 page load approved third-party resources while keeping navigation restricted,
 set [`embedded_origins`](docs/operations.md#scoped-page-resources) on a fresh
-task. Verify both lists in the result. Human verification stays in the viewer.
+task. Verify both lists in the result. For a new isolated task, the owner
+can instead approve [public HTTPS rendering](docs/operations.md#owner-approved-public-https-rendering)
+once. This lets Chrome load public page dependencies while agent navigation,
+reading and control stay restricted. Human verification stays in the viewer.
 
 The same workflow works from the CLI. Run `node src/cli.mjs help` for syntax.
 The [operations guide](docs/operations.md) has client registration commands and

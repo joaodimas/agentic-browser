@@ -2,13 +2,15 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { BrowserError, fail, hash, name, normalizeOrigin, allowsOrigin, privateDir, save, load } from './common.mjs';
+import { PublicDestinations } from './public-address.mjs';
 import { cleanupDecision, LEASE_GRACE_MS, SESSION_GUIDANCE } from './cleanup.mjs';
 
 export class Registry {
   constructor({ state, profileRoot, runtime, now = () => Date.now(), test = false,
-    cleanupMode = 'dry-run', protectedProfiles = [] }) {
+    cleanupMode = 'dry-run', protectedProfiles = [], publicTask }) {
     if (!['dry-run', 'apply'].includes(cleanupMode)) fail('CLEANUP_MODE', 'Cleanup mode must be dry-run or apply.');
     this.cleanupMode = cleanupMode;
+    this.publicTask = publicTask;
     this.protectedProfiles = new Set(protectedProfiles.map(name));
     this.state = privateDir(state); this.profileRoot = privateDir(profileRoot);
     this.runtime = runtime; this.now = now; this.test = test;
@@ -34,7 +36,8 @@ export class Registry {
     const lease = p.lease;
     return { profile: p.profile, browser: this.runtime.has(p.profile) ? 'running' : 'stopped',
       state: p.state || 'idle', origins: p.origins, permanent_pin: p.permanentPin ?? null,
-      ...(lease?.embeddedOrigins && { embedded_origins: [...lease.embeddedOrigins] }),
+      ...(lease?.pageResources ? { page_resources: lease.pageResources }
+        : lease?.embeddedOrigins && { embedded_origins: [...lease.embeddedOrigins] }),
       owner: lease ? { client: lease.client, owner: lease.owner, task: lease.task, expires_at: lease.pinned || p.permanentPin ? null : new Date(lease.expires).toISOString() } : null,
       pending_user_action: p.userAction || null, handoff_to: p.handoffTo || null,
       download_count: (p.downloads || []).length };
@@ -62,6 +65,10 @@ export class Registry {
   }
   authorize(p, args) {
     const token = args.token;
+    if (p?.lease?.pageResources && (p.lease.owner !== args.owner || p.lease.client !== args.client ||
+        this.publicTask?.profile !== p.profile || this.publicTask.owner !== args.owner ||
+        this.publicTask.client !== args.client))
+      fail('NOT_OWNER', 'This public rendering task is bound to its original operator grant.');
     if (!p?.lease || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token) || !crypto.timingSafeEqual(Buffer.from(hash(token)), Buffer.from(p.lease.digest))) fail('NOT_OWNER', 'This operation requires the current task lease. Do not reuse another task’s browser.');
     return p;
   }
@@ -77,7 +84,7 @@ export class Registry {
     this.clearLease(p);
     this.log(p.profile, client, 'expire', 'stopped_owned_browser');
   }
-  async acquire({ profile, client, owner, task, origins = [], embedded_origins, ttl_minutes = 30 }) {
+  async acquire({ profile, client, owner, task, origins = [], embedded_origins, page_resources, ttl_minutes = 30 }) {
     return this.serial(profile, async () => {
       name(client);
       if (typeof owner !== 'string' || owner.length < 1 || owner.length > 160 || typeof task !== 'string' || !task.trim() || task.length > 200) fail('INVALID_OWNER', 'A stable task owner and a short, non-sensitive purpose are required.');
@@ -85,6 +92,26 @@ export class Registry {
       if (!Array.isArray(origins) || origins.length > 20)
         fail('INVALID_ORIGIN', 'Supply at most 20 exact HTTPS origins when restricting a browser.');
       const approved = [...new Set(origins.map(o => normalizeOrigin(o, { test: this.test })))];
+      const publicMode = page_resources !== undefined;
+      const grant = this.publicTask;
+      const profileDir = path.join(this.profileRoot, profile);
+      // A grant belongs to one new isolated profile and one owner. It is never
+      // a default for existing browsers or a way to upgrade a live lease.
+      if (publicMode || grant) {
+        if (page_resources !== 'public_https' || embedded_origins !== undefined ||
+            !approved.length || this.runtime.shared || profile === 'personal' ||
+            grant?.profile !== profile || grant.client !== client || grant.owner !== owner ||
+            !Array.isArray(grant.origins) || grant.origins.length !== approved.length ||
+            !approved.every(origin => grant.origins.includes(origin)))
+          fail('RESOURCE_AUTHORIZATION', 'Public HTTPS rendering requires a matching isolated owner grant and exact navigation origins.');
+        if (this.records.profiles[profile] || fs.existsSync(profileDir))
+          fail('FRESH_PROFILE_REQUIRED', 'Choose a fresh, separate profile. Existing sessions cannot change rendering mode.');
+        const destinations = new PublicDestinations();
+        if (!(await Promise.all(approved.map(origin => destinations.allows(origin)))).every(Boolean))
+          fail('INVALID_ORIGIN', 'Public HTTPS sessions require public HTTPS destinations.');
+      }
+      if (this.records.profiles[profile]?.publicOnly)
+        fail('FRESH_PROFILE_REQUIRED', 'A public rendering profile cannot be reused.');
       let dependencies;
       if (embedded_origins !== undefined) {
         if (!approved.length || !Array.isArray(embedded_origins) || embedded_origins.length > 20)
@@ -118,6 +145,11 @@ export class Registry {
       const token = crypto.randomBytes(32).toString('hex');
       p.lease = { client, owner, task, digest: hash(token), ttl: ttl_minutes * 60_000, expires: this.now() + ttl_minutes * 60_000, pinned: false };
       if (dependencies) p.lease.embeddedOrigins = dependencies;
+      if (publicMode) {
+        p.publicOnly = true;
+        p.lease.pageResources = page_resources;
+        p.lease.embeddedOrigins = []; // Keep all existing render-only frame and action guards.
+      }
       p.state = 'owned'; p.handoffTo = null; p.userAction = null;
       delete p.handoffAt;
       delete p.lastViewerAt;
@@ -137,6 +169,8 @@ export class Registry {
       const { client } = lease;
       let result;
       try {
+        if (lease.pageResources && (op === 'add_origins' || op === 'pin' || (op === 'handoff' && args.to_client)))
+          fail('RESOURCE_AUTHORIZATION', 'A public rendering task cannot change owners or navigation permissions.');
         if (['handoff','resume','add_origins'].includes(op)) this.runtime.invalidateCaptures?.(p.profile);
         if (op === 'owned_status' || op === 'heartbeat') result = this.publicRecord(p);
         else if (op === 'pin') {

@@ -31,7 +31,15 @@ const runtimeOptions = { operations: localSetup.operations, desktopProfiles: loc
 const runtime = personalMode ? new PersonalRuntime(PROFILE_ROOT, {
   ...runtimeOptions, desktopDisplay, desktopAuthority, desktops,
 }) : new Runtime(runtimeOptions);
+// The operator provides an exact one-task grant only to a separate instance.
+// The client must also request the mode. Never activate it on a shared broker.
+const publicTask = process.env.AGENTIC_BROWSER_PUBLIC_HTTPS_TASK;
+if (publicTask && (personalMode || sharedProfileOnly || !process.env.AGENTIC_BROWSER_STATE_DIR ||
+    !process.env.AGENTIC_BROWSER_PROFILE_DIR || !process.env.AGENTIC_BROWSER_WEB_PORT ||
+    process.env.AGENTIC_BROWSER_LOCAL_SETUP !== '0'))
+  throw new Error('Use dedicated state, profiles, viewer port and no local extensions for public rendering.');
 const registry = new Registry({ state: STATE, profileRoot: PROFILE_ROOT, runtime,
+  publicTask: publicTask ? JSON.parse(publicTask) : undefined,
   test: process.env.AGENTIC_BROWSER_TEST === '1', cleanupMode, protectedProfiles: config.cleanup_protected_profiles });
 const methods = new Set(['acquire','owned_status','heartbeat','pin','unpin','release','handoff','resume','add_origins','tabs','new_tab','close_tab','navigate','snapshot','review_form','screenshot','click','click_at','fill','upload','credential_fill','card_fill','press','select','scroll','downloads','artifact', ...Object.keys(localSetup.operations ?? {})]);
 const passive = new Set(['owned_status','heartbeat','tabs','downloads','artifact','pin','unpin','add_origins']);
@@ -43,6 +51,12 @@ function existingServices() {
 }
 async function dispatch(body) {
   // A distinct wire operation makes new clients fail closed against older brokers.
+  if (body.operation === 'acquire_public_https') {
+    if (body.page_resources !== 'public_https') fail('RESOURCE_AUTHORIZATION', 'Explicit public HTTPS mode required.');
+    body = { ...body, operation: 'acquire' };
+  }
+  if (body.operation === 'acquire' && body.page_resources !== undefined && !publicTask)
+    fail('RESOURCE_AUTHORIZATION', 'A dedicated owner-approved broker is required.');
   if (body.operation === 'acquire_scoped') {
     if (!Array.isArray(body.embedded_origins)) fail('INVALID_ORIGIN', 'Specify embedded_origins for this task.');
     body = { ...body, operation: 'acquire' };
